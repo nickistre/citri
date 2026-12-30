@@ -3,6 +3,7 @@ require 'tmpdir'
 require_relative 'cancelled'
 require_relative 'session_file'
 require_relative 'gpu_lock'
+require_relative 'disk_cache'
 
 module Citri
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -203,8 +204,8 @@ module Citri
     # checkpoints: blocks by position, the last one at the end of tokens.
     # pieces: [from, to, block], from 0 to the end of tokens.
     # used: when the virtual clock says it was used. paused: whether a request
-    # that waits for the GPU goes on from its end.
-    Session = Struct.new(:tokens, :checkpoints, :pieces, :used, :paused)
+    # that waits for the GPU goes on from its end. at: when it was saved.
+    Session = Struct.new(:tokens, :checkpoints, :pieces, :used, :paused, :at)
     # A conversation in a slot that is not in use. saved: whether it is a
     # session as it is. turn: that of the request that it belongs to.
     Resident = Struct.new(:checkpoints, :pieces, :used, :saved, :prompt_end, :turn)
@@ -264,8 +265,25 @@ module Citri
       end
     end
 
+    # Keeps conversations in files of the directory dir (DiskCache): those that
+    # the budget has no room for, and at close all of them. A request that goes
+    # on with one gets it from there, also in another process. Needs a
+    # fingerprint, as save_session does, and the graphs. stem: begins the names.
+    # limit_mib: of the files, negative for none. shared: whether the limit is
+    # for the files of all servers in dir. min_checkpoints: a session goes to
+    # its file before the budget leaves it fewer checkpoints than this beside
+    # its end (0: only with its end, -1: before it loses any). variant: what
+    # the K/V depends on beside the fingerprint.
+    def open_disk(dir, stem:, limit_mib:, shared: false, min_checkpoints: 1, variant: nil)
+      raise ArgumentError, 'this engine cannot save sessions' unless respond_to?(:fingerprint)
+      raise ArgumentError, 'cache-min-checkpoints must be -1 or more' if min_checkpoints < -1
+      @min_checkpoints = min_checkpoints
+      @disk = DiskCache.new(dir, stem: stem, key: [fingerprint, variant].compact.join('; '), limit_mib: limit_mib, shared: shared)
+    end
+
     def close
       @writer&.join
+      @gpu.synchronize { flush } if @disk
       release_graph
       discard(@sessions.last) until @sessions.empty?
       @blocks.close
@@ -617,6 +635,8 @@ module Citri
           n = reusable(session.tokens,session.checkpoints,ids,boundary)
           best, position = session, n if n > position
         end
+        found = disk_candidate(ids,boundary,position)
+        return resume_from_disk(*found) if found
       end
       if best.is_a?(Integer)
         use(best)
@@ -646,7 +666,7 @@ module Citri
       whole = best && position == best.tokens.size && !best.paused
       needed << best.checkpoints[best.tokens.size] if best
       best.used = @clock if whole
-      park(whole ? moving(best) : 0, needed)
+      leave(whole ? moving(best) : 0, needed)
       resume(best,position) if best
       @used = @clock
       evict_for(0, needed: [@checkpoints[position]])
@@ -675,10 +695,14 @@ module Citri
     # multiples of SPACING, so that a piece on its way to a file takes little
     # memory.
     def save_pieces(saved, position)
-      cuts = @checkpoints.keys + (saved/SPACING+1..position/SPACING).map { |i| i*SPACING } + [position]
-      save_kv(saved, cuts.select { |n| n > saved && n <= position }.uniq.sort) do |from,to,kv|
+      save_kv(saved, cuts(saved, position)) do |from,to,kv|
         @pieces << [from, to, @blocks.add(kv.sum(&:bytesize), [[kv, nil]])]
       end
+    end
+
+    def cuts(saved, position)
+      cuts = @checkpoints.keys + (saved/SPACING+1..position/SPACING).map { |i| i*SPACING } + [position]
+      cuts.select { |n| n > saved && n <= position }.uniq.sort
     end
 
     # The bytes that are free once the session is on the device: its K/V in
@@ -726,14 +750,15 @@ module Citri
       end
     end
 
-    # Loads the pieces after the first `same`, which the device has.
-    def load_kv(pieces, same)
-      read = ->(block) { @blocks.read(block).first.first }
+    # Loads the pieces after the first `same`, which the device has. The block
+    # reads a piece that is not a block's.
+    def load_kv(pieces, same, &read)
+      read ||= ->(piece) { @blocks.read(piece.last).first.first }
       if ranges?
-        pieces.drop(same).each { |from,to,block| @target.transfer_kv(to, read.(block), to, from: from, **on) }
+        pieces.drop(same).each { |piece| @target.transfer_kv(piece[1], read.(piece), piece[1], from: piece[0], **on) }
       elsif same < pieces.size
         to = pieces.last[1]
-        @target.transfer_kv(to, pieces.map { |_,_,block| read.(block) }.transpose.map(&:join), to, **on)
+        @target.transfer_kv(to, pieces.map(&read).transpose.map(&:join), to, **on)
       end
     end
 
@@ -770,7 +795,7 @@ module Citri
         else
           block = least_worth(head,needed)
           return false unless block
-          drop(block)
+          drop(block,needed)
         end
       end
       true
@@ -796,12 +821,16 @@ module Citri
     end
 
     # Takes a checkpoint from every conversation. A session does not outlast its
-    # end: what is left of it then is what others share.
-    def drop(block)
+    # end: what is left of it then is what others share. One that would lose too
+    # much goes to disk instead, whole, unless it is about to be used.
+    def drop(block, needed = [])
       @sessions.dup.each do |session|
-        position = session.checkpoints.key(block)
-        if position == session.tokens.size then discard(session)
-        elsif position then @blocks.release(session.checkpoints.delete(position))
+        position = session.checkpoints.key(block) or next
+        last = position == session.tokens.size
+        spill = @disk && !session.paused && (last || @min_checkpoints.negative? || session.checkpoints.size-2 < @min_checkpoints) &&
+                needed.none? { |other| other && session.checkpoints.value?(other) }
+        if (spill && write_to_disk(session)) || last then discard(session)
+        else @blocks.release(session.checkpoints.delete(position))
         end
       end
       @residents.each_value do |resident|
@@ -880,10 +909,131 @@ module Citri
       # A session that this one continues has nothing more to offer.
       @sessions.select { |old| old.tokens.size <= tokens.size && old.tokens == tokens.first(old.tokens.size) }
                .each { |old| discard(old) unless old.paused || needed.any? { |block| old.checkpoints.value?(block) } }
-      session = Session.new(tokens.dup, @checkpoints.dup, @pieces.dup, @used)
+      session = Session.new(tokens.dup, @checkpoints.dup, @pieces.dup, @used, nil, Time.now)
       (session.pieces.map(&:last)+session.checkpoints.values).each { |block| @blocks.retain(block) }
       @sessions << session
       session
+    end
+
+    # Before another conversation takes the slot: a session, or without room for
+    # that a file.
+    def leave(moving = 0, needed = [])
+      return if @saved || park(moving,needed) || !@disk
+      write_live_to_disk
+    end
+
+    def write_to_disk(session)
+      states = session.checkpoints.transform_values { |block| -> { @blocks.read(block) } }
+      bytes = (session.pieces.map(&:last)+session.checkpoints.values).sum(&:bytes)
+      write_disk(session.tokens, states, bytes, session.at) do |put|
+        session.pieces.each { |from,to,block| put.(from, to, @blocks.read(block).first.first) }
+      end
+    end
+
+    def write_live_to_disk(used_at = Time.now)
+      join_pending_snapshot
+      tokens = live_tokens.dup
+      return if tokens.empty?
+      trim_pieces(tokens.size)
+      states = @checkpoints.transform_values { |block| -> { @blocks.read(block) } }
+      states[tokens.size] ||= -> { self.states.map { |state| state.snapshot(**on) } }
+      write_disk(tokens, states, @target.kv_bytes(tokens.size)+states.size*state_bytes, used_at) do |put|
+        @pieces.each { |from,to,block| put.(from, to, @blocks.read(block).first.first) }
+        save_kv(saved_kv, cuts(saved_kv, tokens.size), &put)
+      end
+    end
+
+    # Whether the conversation is on disk now. If it cannot be, it is dropped,
+    # as without the files.
+    def write_disk(tokens, states, bytes, used_at, &kv)
+      @disk.write(tokens, states: states, bytes: bytes+tokens.size*8, used_at: used_at, &kv)
+    rescue SystemCallError, IOError => e
+      warn "citri: prompt cache: could not write #{tokens.size} tokens to disk: #{e.message}"
+      false
+    end
+
+    # At exit, all conversations go to disk, the one used last first, so that
+    # one that is cut short misses the oldest. The files' times tell the order.
+    def flush
+      found = @sessions.map { |session| [session.used, session.at, -> (at) { write_to_disk(session.tap { session.at = at }) }] }
+      if @target
+        (0...resident_sessions).each do |slot|
+          use(slot)
+          next if @saved || live_tokens.empty?
+          found << [@used, nil, lambda do |at|
+            use(slot)
+            write_live_to_disk(at)
+          end]
+        end
+      end
+      now = Time.now
+      found.sort_by { |used,| -used }.each_with_index do |(_, at, write), i|
+        write.([at, now-i].compact.min)
+      rescue StandardError => e
+        warn "citri: prompt cache: saving a conversation at exit failed: #{e.full_message}"
+      end
+    end
+
+    # The conversation on disk that shares more than floor tokens with ids and
+    # can be read, as resume_from_disk takes it.
+    def disk_candidate(ids, boundary, floor)
+      return unless @disk
+      @disk.entries.map { |entry| [entry, reusable(entry.tokens,entry.states,ids,boundary)] }
+           .select { |_,n| n > floor }.sort_by { |_,n| -n }.each do |entry,n|
+        io = @disk.open(entry) or next
+        begin
+          bytes = entry.pieces.sum { |_,to,_,sizes| to <= n ? sizes.sum : 0 }
+          raise IOError, 'its K/V does not match this model' unless bytes == @target.kv_bytes(n)
+          return [entry, io, n, @disk.read_state(io,entry,n)]
+        rescue SystemCallError, IOError => e
+          io.close
+          @disk.remove(entry,e.message)
+        end
+      end
+      nil
+    end
+
+    # Makes a conversation on disk the live one, up to position, and returns
+    # that. The file goes if that is all of it, as the conversation goes on. If
+    # it cannot be read after all, the live conversation is empty.
+    def resume_from_disk(entry, io, position, snapshots)
+      use(spare_slot)
+      @clock += 1
+      leave
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      join_pending_snapshot
+      self.checkpoints = {}
+      trim_pieces(0)
+      @used, @saved, @prompt_end = @clock, false, position
+      begin
+        live_tokens.replace(entry.tokens.first(position))
+        load_kv(entry.pieces.select { |_,to,| to <= position }, 0) { |piece| @disk.read_piece(io,piece) }
+      rescue SystemCallError, IOError => e
+        @disk.remove(entry,e.message)
+        rewind(0,[])
+        return 0
+      end
+      rewind(position,snapshots)
+      adopt(io,entry,position,snapshots)
+      warn format('citri: prompt cache: restored %d tokens from disk in %.2f s', position, Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
+      position == entry.tokens.size ? @disk.remove(entry) : @disk.touch(entry)
+      position
+    ensure
+      io.close
+    end
+
+    # Brings back the checkpoints up to position, the most important first, as
+    # long as they are worth more than what they displace.
+    def adopt(io, entry, position, snapshots)
+      PromptCache.by_importance(entry.states.keys.select { |n| n <= position }).each do |n|
+        block = @blocks.add(state_bytes, n == position ? snapshots : @disk.read_state(io,entry,n))
+        @checkpoints[n] = block
+        next if evict_for(0, head: position) && @checkpoints[n].equal?(block)
+        @blocks.release(@checkpoints.delete(n)) if @checkpoints[n].equal?(block)
+        break
+      end
+    rescue SystemCallError, IOError => e
+      warn "citri: prompt cache: could not read a checkpoint: #{e.message}"
     end
 
     # The gap between neighboring checkpoints may grow with their distance from

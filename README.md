@@ -43,6 +43,8 @@ An engine is a Rack application. `include Citri::OpenAI` handles routing, JSON, 
 
 `Citri::PromptCache` keeps one conversation on the device, or as many as the engine's `resident_sessions` says, and others in RAM or an unlinked spill file, and matches prefixes. Conversations with the same beginning share its checkpoints and K/V. Requests run one at a time, or take turns if the engine sets `parallel` and calls `yield_generation` between batches and decoding rounds. The engine subclasses it to bind its graphs, prefill and decode. Its target and any drafter save and restore their state as opaque `[parts, meta]` snapshots.
 
+With `open_disk`, called once the graphs are there, the cache also keeps conversations in files: those that `--cache-size` has no room for, and all of them at exit. A request that goes on with one continues from the file, also after a restart. Files are named `STEM.citri.pcache-HASH-N`, where the hash covers the engine's `fingerprint`; without `shared:`, files of the same stem with another hash are deleted at start. When the limit is reached, those used least recently go. With `shared: true` the limit covers every `*.pcache-*` file in the directory, as llama-server's `--cache-disk-shared` does, so that both can share one. At exit, the server needs time to write what it holds before it is killed.
+
 The [API documentation](https://rubydoc.info/gems/citri) lists the methods each provides and expects; it is generated from the comments in [`lib/citri`](lib/citri).
 
 ## Developing the Core

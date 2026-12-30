@@ -1171,4 +1171,344 @@ class PromptCacheTest < Minitest::Test
     assert_equal value, Citri::SessionFile.decode(JSON.parse(JSON.generate(Citri::SessionFile.encode(value))))
     assert_raises(ArgumentError) { Citri::SessionFile.encode(Object.new) }
   end
+
+  # Runs the block with a directory and a proc that opens a cache with its
+  # files there, as another process would.
+  def with_disk(storage: :ram, limit: -1, **options)
+    Dir.mktmpdir do |dir|
+      opened = []
+      start = lambda do |key: 'model 1', target: Target.new, ram_mib: 1024, limit_mib: limit, **more|
+        c = SessionCache.new(target, storage: storage, ram_mib: ram_mib)
+        c.fingerprint = key
+        c.send(:bind)
+        c.open_disk(dir, stem: 'model', limit_mib: limit_mib, **options, **more)
+        opened << c
+        c
+      end
+      capture_io { yield dir, start }
+    end
+  end
+
+  def files(dir) = Dir.children(dir).sort
+  def on_disk(c) = c.instance_variable_get(:@disk).entries.map { |e| e.tokens.first }
+
+  def test_conversations_outlive_the_process
+    %i[ram file].each do |storage|
+      with_disk(storage: storage) do |dir, start|
+        a, b = (1..20_000).to_a, [30_000]*9_000
+        c = start.call
+        [a, b].each { |ids| assert_equal 0, warm(c, ids) }
+        assert_empty files(dir)
+        c.close
+        assert_equal 2, files(dir).size
+        # The live one was used last.
+        assert_equal [1, 30_000], on_disk(c = start.call)
+        assert_equal 19_999, warm(c, a + [5])
+        assert_equal [30_000], on_disk(c)
+        # Its checkpoints came back too.
+        assert_equal 8192, warm(c, a.first(9000) + [1, 2, 3])
+        assert_equal 8_999, warm(c, b)
+        assert_empty files(dir)
+        c.close
+      end
+    end
+  end
+
+  def test_a_branch_leaves_the_file_of_the_rest
+    with_disk do |dir, start|
+      ids = (1..20_000).to_a
+      c = start.call
+      warm(c, ids)
+      c.close
+      c = start.call
+      assert_equal 16_384, warm(c, ids.first(17_000) + [7, 7])
+      assert_equal 1, files(dir).size
+      assert_equal 19_999, warm(c, ids)
+      assert_empty files(dir)
+      c.close
+    end
+  end
+
+  def test_what_the_budget_has_no_room_for_goes_to_disk
+    %i[ram file].each do |storage|
+      with_disk(storage: storage) do |dir, start|
+        c = start.call(ram_mib: 1)
+        # Each takes 8*40000 bytes of K/V and its checkpoints.
+        chats = 5.times.map { |i| Array.new(40_000, i) }
+        chats.each { |ids| assert_equal 0, warm(c, ids) }
+        assert_equal [0], on_disk(c)
+        chats.each { |ids| assert_equal 39_999, warm(c, ids) }
+        # Larger than the budget, or without one.
+        large = Array.new(200_000, 9)
+        assert_equal 0, warm(c, large)
+        assert_equal 39_999, warm(c, chats[0])
+        assert_includes on_disk(c), 9
+        assert_equal 199_999, warm(c, large)
+        c.close
+        c = start.call(ram_mib: 0)
+        chats.each { |ids| assert_equal 39_999, warm(c, ids) }
+        assert_equal 199_999, warm(c, large)
+        c.close
+      end
+    end
+  end
+
+  def test_a_session_goes_to_disk_before_it_loses_its_checkpoints
+    ids = Array.new(40_000, 1)
+    {1 => 2, 2 => 3, -1 => nil, 0 => 1}.each do |min, least|
+      with_disk(min_checkpoints: min) do |_, start|
+        c = start.call
+        warm(c, ids)
+        warm(c, [2, 2])
+        session = c.instance_variable_get(:@sessions).find { |s| s.tokens.size == 39_999 }
+        all = session.checkpoints.size
+        # Leaves less and less room.
+        while c.instance_variable_get(:@sessions).include?(session)
+          seen = session.checkpoints.size
+          c.instance_variable_set(:@budget, c.instance_variable_get(:@blocks).bytes-1)
+          c.send(:evict_for, 0)
+          verify(c)
+        end
+        assert_equal least || all, seen
+        entry = c.instance_variable_get(:@disk).entries.first
+        assert_equal seen, entry.states.size
+        c.close
+      end
+    end
+  end
+
+  def test_the_limit_takes_the_files_used_least_recently
+    with_disk do |dir, start|
+      c = start.call
+      chats = 4.times.map { |i| Array.new(60_000, i) } # about 0.9 MiB each
+      chats.each { |ids| warm(c, ids) }
+      warm(c, chats[0])
+      c.close
+      assert_equal [1, 2, 3, 0], on_disk(c = start.call)
+      c.instance_variable_set(:@disk, nil) # nothing is written at close
+      c.close
+      assert_equal [3, 0], on_disk(c = start.call(limit_mib: 2))
+      # One that is larger than the limit is not written, and takes no other's place.
+      warm(c, Array.new(300_000, 9))
+      c.close
+      assert_equal [3, 0], on_disk(start.call(limit_mib: 2))
+    end
+  end
+
+  def test_other_files_in_the_directory
+    with_disk do |dir, start|
+      c = start.call
+      warm(c, [1, 2, 3])
+      c.close
+      other = File.join(dir, 'llama.pcache-0123-0')
+      partial = File.join(dir, files(dir).first.sub(/\d+\z/, '7.tmp'))
+      [other, partial].each { |path| File.write(path, 'x' * 1_500_000) }
+      File.utime(1, 1, other)
+      # Shared, those of the same model with other settings stay.
+      assert_empty on_disk(start.call(key: 'model 2', shared: true))
+      assert_equal 3, files(dir).size
+      assert_equal [1], on_disk(start.call(shared: true))
+      refute_path_exists partial
+      assert_path_exists other
+      # A shared limit covers the other server's files, oldest first.
+      assert_equal [1], on_disk(start.call(shared: true, limit_mib: 1))
+      refute_path_exists other
+      File.write(other, 'x' * 1_500_000)
+      assert_equal [1], on_disk(start.call(limit_mib: 1))
+      assert_path_exists other
+      # Without sharing, files of the same model with other settings go.
+      assert_empty on_disk(start.call(key: 'model 2'))
+      assert_equal [File.basename(other)], files(dir)
+    end
+  end
+
+  def test_files_that_are_gone_or_damaged_are_misses
+    ids = (1..20_000).to_a
+    damage = {
+      gone: ->(path) { File.unlink(path) },
+      cut: ->(path) { File.truncate(path, 1000) },
+      other: ->(path) { File.write(path, 'not a session') }
+    }
+    damage.each_value do |harm|
+      with_disk do |dir, start|
+        c = start.call
+        warm(c, ids)
+        c.close
+        c = start.call
+        harm.call(File.join(dir, files(dir).first))
+        assert_equal 0, warm(c, ids)
+        assert_empty files(dir)
+        c.close
+        # At start, they are not there.
+        harm.call(File.join(dir, files(dir).first))
+        assert_empty on_disk(start.call)
+        assert_empty files(dir)
+      end
+    end
+    # A read that fails halfway leaves an empty conversation.
+    with_disk do |dir, start|
+      c = start.call
+      warm(c, ids)
+      c.close
+      c = start.call
+      disk, reads = c.instance_variable_get(:@disk), 0
+      disk.define_singleton_method(:read_piece) { |io, piece| (reads += 1) > 1 ? raise(IOError, 'bad sector') : super(io, piece) }
+      assert_equal 0, warm(c, ids)
+      assert_empty files(dir)
+      c.close
+    end
+  end
+
+  def test_a_failed_write_drops_the_conversation_as_without_files
+    with_disk do |dir, start|
+      c = start.call(ram_mib: 0)
+      warm(c, [1, 2, 3])
+      c.instance_variable_get(:@disk).define_singleton_method(:make_room) { |_| raise Errno::ENOSPC }
+      _, log = capture_io { assert_equal 0, warm(c, [4, 5, 6]) }
+      assert_match(/could not write 2 tokens/, log)
+      assert_empty files(dir)
+      assert_equal 0, warm(c, [1, 2, 3])
+    end
+  end
+
+  def test_image_tokens_and_metadata_in_files
+    Dir.mktmpdir do |dir|
+      open = -> { Citri::DiskCache.new(dir, stem: 'm', key: 'k', limit_mib: -1) }
+      capture_io do
+        tokens = [1, -(1 << 61), 3]
+        states = {2 => -> { [[['a'.b, ''.b], [1, :x]]] }, 3 => -> { [[['bc'.b], nil], [['d'.b], {first: 2}]] }}
+        assert open.call.write(tokens, states: states, bytes: 0) { |put| put.(0, 2, ['kv'.b, 'KV'.b]); put.(2, 3, ['k'.b, 'K'.b]) }
+        disk = open.call
+        entry = disk.entries.fetch(0)
+        assert_equal tokens, entry.tokens
+        io = disk.open(entry)
+        assert_equal [%w[kv KV], %w[k K]], entry.pieces.map { |piece| disk.read_piece(io, piece) }
+        states.each { |position, load| assert_equal load.call, disk.read_state(io, entry, position) }
+        io.close
+      end
+    end
+  end
+
+  def test_files_need_a_fingerprint
+    c = cache
+    assert_raises(ArgumentError) { c.open_disk(Dir.tmpdir, stem: 'm', limit_mib: 1) }
+  ensure
+    c&.close
+  end
+
+  def test_files_with_targets_without_ranges
+    with_disk do |_, start|
+      old = lambda do
+        Target.new.tap do |target|
+          def target.transfer_kv(n, kv, stored_tokens = nil) = super
+        end
+      end
+      ids = (1..20_000).to_a
+      c = start.call(target: old.call)
+      warm(c, ids)
+      c.close
+      c = start.call(target: old.call)
+      assert_equal 16_384, warm(c, ids.first(17_000) + [7, 7])
+      assert_equal 19_999, warm(c, ids)
+      c.close
+    end
+  end
+
+  # A request is about to use the session, or goes on from it.
+  def test_a_session_in_use_loses_a_checkpoint_rather_than_its_place
+    with_disk(min_checkpoints: -1) do |dir, start|
+      c = start.call
+      warm(c, Array.new(40_000, 1))
+      warm(c, [2, 2])
+      session = c.instance_variable_get(:@sessions).find { |s| s.tokens.size == 39_999 }
+      first, second, *, last = session.checkpoints.sort.map(&:last)
+      c.send(:drop, first, [last])
+      session.paused = true
+      c.send(:drop, second)
+      session.paused = false
+      assert_includes c.instance_variable_get(:@sessions), session
+      refute session.checkpoints.value?(first) || session.checkpoints.value?(second)
+      assert_empty files(dir)
+      verify(c)
+      c.send(:drop, session.checkpoints.values.first)
+      refute_includes c.instance_variable_get(:@sessions), session
+      assert_equal [1], on_disk(c)
+      c.close
+    end
+  end
+
+  def test_a_branch_counts_as_use_of_the_file
+    with_disk do |_, start|
+      c = start.call
+      a, b = Array.new(20_000, 1), Array.new(20_000, 2)
+      [a, b].each { |ids| warm(c, ids) }
+      c.close
+      c = start.call
+      path = c.instance_variable_get(:@disk).entries.first.path
+      File.utime(1, 1, path)
+      assert_equal 16_384, warm(c, a.first(17_000) + [7, 7])
+      assert_equal [2, 1], on_disk(c)
+      assert_operator File.mtime(path), :>, Time.now-60
+      c.close
+    end
+  end
+
+  def test_a_file_replaces_those_that_it_continues
+    Dir.mktmpdir do |dir|
+      capture_io do
+        disk = Citri::DiskCache.new(dir, stem: 'm', key: 'k', limit_mib: -1)
+        write = lambda do |tokens|
+          disk.write(tokens, states: {tokens.size => -> { [[['s'.b], nil]] }}, bytes: 0) { |put| put.(0, tokens.size, ['kv'.b]) }
+        end
+        [[1, 2], [1, 3], [1, 2, 3], [1, 2, 3]].each { |tokens| assert write.call(tokens) }
+        assert_equal [[1, 3], [1, 2, 3]], disk.entries.map(&:tokens)
+        assert_equal 2, files(dir).size
+        # What a file has a checkpoint for is there already.
+        states = [2, 4].to_h { |n| [n, -> { [[['s'.b], nil]] }] }
+        assert disk.write([5, 6, 7, 8], states: states, bytes: 0) { |put| put.(0, 4, ['kv'.b]) }
+        assert write.call([5, 6])
+        assert_equal [[1, 3], [1, 2, 3], [5, 6, 7, 8]], disk.entries.map(&:tokens)
+      end
+    end
+  end
+
+  # Conversations that go on, branch and alternate, with little room and
+  # restarts, reply as they do alone.
+  def test_random_conversations_with_files
+    [1, 3].product(%i[ram file]).each do |slots, storage|
+      Dir.mktmpdir do |dir|
+        rng = Random.new(slots)
+        create = -> { slots == 1 ? TurnCache.new(Target.new, storage: storage) : SlotCache.new(slots, storage: storage) }
+        start = lambda do
+          c = create.call
+          c.define_singleton_method(:fingerprint) { 'model' }
+          c.instance_variable_set(:@budget, 400_000)
+          c.open_disk(dir, stem: 'm', limit_mib: 2)
+          c
+        end
+        chats = [Array.new(9_000, 1)]
+        _, log = capture_io do
+          c = start.call
+          120.times do |i|
+            if i % 25 == 24
+              c.close
+              c = start.call
+            end
+            chat = chats.sample(random: rng)
+            chat = chat.first(rng.rand(1..chat.size)) if rng.rand < 0.2
+            chat = Array.new(rng.rand(1..12_000), i+2) if rng.rand < 0.15
+            ids = chat + Array.new(rng.rand(1..700)) { rng.rand(1009) }
+            alone = create.call
+            assert_equal ask(alone, ids, 5), out = ask(c, ids, 5)
+            alone.close
+            verify(c)
+            assert_operator c.instance_variable_get(:@blocks).bytes, :<=, 400_000
+            chats = (chats + [ids + out]).last(8)
+          end
+          c.close
+        end
+        assert_operator log.scan('restored').size, :>, 5
+      end
+    end
+  end
 end
