@@ -1,3 +1,12 @@
+## About this branch
+
+`main-custom` is upstream `v0.2.4` plus the items below. Each item lives on its own branch off `main` and is merged with `--no-ff`.
+
+1. **Conversations in files that outlive the process** (`feature/prompt-cache-disk-tier`, `b4058d2`, merged in `39b59b7`). Adds `PromptCache#open_disk`, for engines to offer a persistent prompt cache; see [Writing an Engine](#writing-an-engine). Without the call, nothing changes.
+   - Tested with the CPU suite (100 runs, 0 failures), which includes random conversations with little memory and restarts, against replies without a cache.
+
+---
+
 # Citri
 
 Citri is a runtime for a collection of inference engines, each running one model family on one kind of hardware, for long contexts and agentic work on a single machine. Engines are distributed as RubyGems. Installing one brings in this gem, which provides the `citri` command and an OpenAI-compatible server with a chat UI.
